@@ -63,7 +63,7 @@ Page({
   wx.navigateTo({ url })
  },
  openChapter() { if (this.data.chapter) wx.navigateTo({ url: '/pages/chapter/detail/index?id=' + this.data.chapter.id }) },
- openOrganize() { if (!this.data.moment.canOrganize) return; this.setData({ organizePanel: true, organizeError: '', chapters: store.getChapters().filter(item => item.status !== 'ARCHIVED') }) },
+ openOrganize() { if (!this.data.moment.canOrganize) return; this.setData({ organizePanel: true, organizeError: '', chapters: store.getChapters('ONGOING') }) },
  closeOrganize() { this.setData({ organizePanel: false }) },
  organize(e) {
   const chapter = store.getChapter(e.currentTarget.dataset.id)

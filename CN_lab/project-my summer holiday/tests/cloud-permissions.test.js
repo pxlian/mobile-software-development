@@ -39,7 +39,21 @@ const ok=async(action,data)=>{const r=await run(action,data);assert.equal(r.ok,t
  assert.equal((await run('saveMoment',{moment:{id:'m',chapterId:'c',content:'旧设备',serverVersion:1},operationId:'old'})).error,'CONFLICT')
  assert.ok(v2.participantIds.includes('guest'),'内容修改不会覆盖成员列表')
  await ok('removeMember',{chapterId:'c',memberId:'member'});user='member';assert.equal((await run('getChapter',{chapterId:'c'})).error,'NOT_A_MEMBER');user='guest';assert.ok(await ok('getMoment',{momentId:'m'}),'整章移除不影响明确的单条授权')
- user='owner';const standalone=await ok('saveMoment',{moment:{id:'solo',chapterId:'',content:'稍后归入'},operationId:'solo1'});assert.equal((await ok('saveMoment',{moment:{id:'solo',chapterId:'c',content:'现在归入',serverVersion:1},operationId:'solo2'})).chapterId,'c')
+ user='member'
+ assert.equal((await run('joinInvite',{code:memberInvite.code})).error,'INVITE_INVALID')
+ user='owner'
+ const fresh=await ok('createInvite',{scope:'chapter',chapterId:'c'})
+ user='member'
+ await ok('joinInvite',{code:fresh.code})
+ assert.equal((await run('revokeInvites',{chapterId:'c'})).error,'OWNER_ONLY')
+ user='owner'
+ await ok('revokeInvites',{chapterId:'c'})
+ assert.equal((await run('peekInvite',{code:fresh.code})).error,'INVITE_INVALID')
+ const closed=await ok('saveChapter',{chapter:{id:'ended',title:'结束',status:'COMPLETED',startDate:'2026-01-01',endDate:'2026-01-31'},operationId:'ended1'})
+ const late=localDateKey=>run('saveMoment',{moment:{id:'late',chapterId:closed.id,content:'补记',localDateKey},operationId:'late1'})
+ assert.equal((await late('2026-02-01')).error,'CHAPTER_CLOSED')
+ assert.ok((await late('2026-01-09')).ok)
+ const standalone=await ok('saveMoment',{moment:{id:'solo',chapterId:'',content:'稍后归入'},operationId:'solo1'});assert.equal((await ok('saveMoment',{moment:{id:'solo',chapterId:'c',content:'现在归入',serverVersion:1},operationId:'solo2'})).chapterId,'c')
  for(let i=0;i<205;i++)rows.ongoing_moments.push({_id:'large'+i,id:'large'+i,chapterId:'c',creatorId:'owner',content:'记录',status:'PUBLISHED'})
  assert.equal((await ok('getChapter',{chapterId:'c'})).moments.length,207,'服务端分页超过 100 条')
  await ok('deleteMoment',{momentId:'m'});assert.equal((await run('getMoment',{momentId:'m'})).error,'DELETED');assert.equal((await run('saveMoment',{moment:{id:'m',chapterId:'c',content:'复活',serverVersion:2},operationId:'resurrect'})).error,'DELETED')

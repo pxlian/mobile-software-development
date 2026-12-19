@@ -217,6 +217,17 @@ async function run() {
  assert.equal(a.store.getMoment(bMoment.id).creator.nickname, '小林')
  assert.ok(a.store.getMoment(bMoment.id).creator.avatar.startsWith('https://signed.test/'))
 
+ // A moved record has no deletion tombstone in the old chapter.
+ const moved = a.store.saveMoment({ chapterId: chapter.id, content: '移出测试' })
+ await a.cloud.flush()
+ await b.cloud.pullChapter(chapter.id)
+ assert.ok(b.store.getMoment(moved.id))
+ a.store.saveMoment({ id: moved.id, chapterId: '' })
+ await a.cloud.flush()
+ await b.cloud.pullChapter(chapter.id)
+ assert.equal(b.store.getMoment(moved.id), null)
+ assert.equal(b.store.search('移出测试').moments.length, 0)
+ assert.equal(a.store.getMoment(moved.id).chapterId, '')
  // Membership is authoritative on the server, including after leaving or removal.
  assert.equal(await b.cloud.removeMember(chapter.id, 'openid_A'), false, '普通成员不能移除创建者')
  assert.equal(await a.cloud.removeMember(chapter.id, 'openid_B'), true)
@@ -224,11 +235,13 @@ async function run() {
  assert.equal(b.store.getChapter(chapter.id), null)
  assert.equal(b.store.getMoment(bMoment.id), null, '退出权限后的 Chapter 内容不可继续从缓存浏览')
  assert.ok(a.store.getMoment(bMoment.id), '退出或移除仍保留共同记录')
- await b.cloud.joinInvite(invitation.code)
+ await assert.rejects(b.cloud.joinInvite(invitation.code), /失效/)
+ const replacement = await a.cloud.createInvite(chapter.id)
+ await b.cloud.joinInvite(replacement.code)
  assert.equal(await b.cloud.removeMember(chapter.id, 'openid_B'), true)
  assert.equal(b.store.getChapter(chapter.id), null)
- rows.ongoing_invites.find(item => item.code === invitation.code).expiresAt = Date.now() - 1
- await assert.rejects(b.cloud.peekInvite(invitation.code), /失效/)
+ rows.ongoing_invites.find(item => item.code === replacement.code).expiresAt = Date.now() - 1
+ await assert.rejects(b.cloud.peekInvite(replacement.code), /失效/)
  const deletedChapter = a.store.saveChapter({ title: '待删除的测试邀请' })
  const deletedInvite = await a.cloud.createInvite(deletedChapter.id)
  a.store.deleteChapter(deletedChapter.id); await a.cloud.flush()

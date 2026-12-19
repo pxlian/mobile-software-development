@@ -10,7 +10,7 @@ Page({data:{id:'',chapter:null,moments:[],limit:12,hasMore:false,filter:'all',ca
  },
  async prepareInvite(){
   if(this.data.preparingInvite)return
-  if(this.data.invite&&this.data.invite.expiresAt>Date.now()+60000)return
+  // Always request a fresh code after possible membership changes.
   this.setData({preparingInvite:true,invite:null,inviteError:''})
   try{this.setData({invite:await cloud.createInvite(this.data.id)})}
   catch(error){this.setData({inviteError:error.message})}

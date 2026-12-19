@@ -91,6 +91,14 @@ function normalizeV2(input) {
   state.version = 3
   state.schemaVersion = 3
   state.editorDrafts = state.editorDrafts || {}
+  // Older clients used one slot even when a draft belonged to a shared chapter.
+  const oldKey = state.currentUserId + ':new'
+  const oldDraft = state.editorDrafts[oldKey]
+  if (oldDraft && oldDraft.chapterId) {
+    const key = oldKey + ':' + oldDraft.chapterId
+    state.editorDrafts[state.editorDrafts[key] ? key + ':legacy' : key] = oldDraft
+    delete state.editorDrafts[oldKey]
+  }
   state.pendingOps = state.pendingOps || []
   state.deletedIds = state.deletedIds || []
   state.momentAccess = state.momentAccess || []
@@ -158,8 +166,13 @@ function init(reload) {
 function getState() { return init() }
 function setState(state) {
   const normalized = normalizeV2(state)
+  const obsolete = cachedState &&
+    cachedState.currentUserId === normalized.currentUserId
+    ? releasedMedia(cachedState, normalized) : []
   storageSet(STORAGE_KEY, normalized)
   cachedState = normalized
+  // Only release files after the replacement and all of its references are durable.
+  obsolete.forEach(removeSavedPath)
   return clone(normalized)
 }
 
@@ -267,7 +280,7 @@ function decorateChapter(chapter, state) {
     members,
     memberPreview: members.slice(0, 4),
     isOwner: chapter.ownerId === state.currentUserId,
-    canAddMoment: (chapter.memberIds || []).includes(state.currentUserId),
+    canAddMoment: chapter.status === 'ONGOING' && canReadChapter(chapter, state),
     dateRange: `${String(chapter.startDate || '').replace(/-/g, '.')} — ${chapter.endDate ? String(chapter.endDate).replace(/-/g, '.') : chapter.status === 'ONGOING' ? '至今' : '结束日期未记录'}`,
     elapsedLabel: chapter.startDate > date.today() ? '即将开始' : chapter.status === 'ONGOING' ? `已走过 ${date.daysBetween(chapter.startDate, date.today())} 天` : chapter.endDate ? `一起走过 ${timing.dayTotal} 天` : '这一段，已成章'
   })
@@ -419,6 +432,13 @@ function saveMoment(payload) {
   if (existing && (existing.creatorId !== state.currentUserId || !canReadMoment(existing, state))) return null
   const chapterId = payload.chapterId === undefined ? (existing && existing.chapterId || '') : payload.chapterId
   if (chapterId && !canReadChapter(rawChapter(state, chapterId), state)) return null
+  const chapter = chapterId && rawChapter(state, chapterId)
+  if (chapter && chapter.status !== 'ONGOING' && (!existing || existing.chapterId !== chapterId || existing.status === 'DRAFT' || (payload.localDateKey && payload.localDateKey !== existing.localDateKey))) {
+    const day = payload.localDateKey
+    if (chapter.status !== 'COMPLETED' || !date.isDateKey(day) || !chapter.startDate || !chapter.endDate || day < chapter.startDate || day > chapter.endDate) {
+      throw new Error('这一章已结束，请从日历补记章内日期，或先恢复为进行中')
+    }
+  }
   // Moving a shared event would change other people's access. Keep it in place.
   if (existing && existing.chapterId !== chapterId && ((existing.participantIds || []).length || state.contributions.some(one => one.momentId === existing.id))) return null
   const now = new Date().toISOString()
@@ -434,14 +454,36 @@ function saveMoment(payload) {
   return decorateMoment(moment, state)
 }
 
-function removeSavedPath(path) {
-  if (!path || path.indexOf('/assets/') === 0 || path.indexOf('cloud://') === 0 || typeof wx === 'undefined' || !wx.removeSavedFile) return
-  wx.removeSavedFile({ filePath: path, fail() {} })
+function mediaReferences(state) {
+  const paths = new Set()
+  function collect(item) {
+    if (!item) return
+    for (const path of [item.voicePath, item.cover, item.avatar, item.image]) if (path) paths.add(path)
+    if (Array.isArray(item.media)) item.media.forEach(media => {
+      if (media) paths.add(typeof media === 'string' ? media : media.path)
+    })
+  }
+  collect(state.profile)
+  ;[state.moments, state.contributions, state.chapters, state.users, Object.values(state.editorDrafts)].forEach(items => items.forEach(collect))
+  state.pendingOps.forEach(op => Object.values(op.data || {}).forEach(collect))
+  return paths
 }
-
-function cleanupMomentMedia(moment) {
-  normalizeMedia(moment).forEach(item => removeSavedPath(item.path))
-  removeSavedPath(moment.voicePath)
+function releasedMedia(previous, next) {
+  const before = mediaReferences(previous)
+  const after = mediaReferences(next)
+  for (const [id, path] of Object.entries(next.mediaCache)) {
+    if (after.has(id) || after.has(path)) after.add(path)
+    else delete next.mediaCache[id]
+  }
+  for (const id of Object.keys(next.mediaUrls)) {
+    if (!after.has(id)) delete next.mediaUrls[id]
+  }
+  for (const path of Object.values(previous.mediaCache)) before.add(path)
+  return Array.from(before).filter(path => !after.has(path))
+}
+function removeSavedPath(path) {
+  if (typeof path !== 'string' || !path || /^(\/assets\/|cloud:|https?:\/\/(?!usr\/))/.test(path) || typeof wx === 'undefined' || !wx.removeSavedFile) return
+  try { wx.removeSavedFile({ filePath: path, fail() {} }) } catch (e) { /* Best effort after commit. */ }
 }
 
 function deleteMoment(id) {
@@ -457,7 +499,6 @@ function deleteMoment(id) {
   state.contributions = state.contributions.filter(item => item.momentId !== id)
   state.comments = state.comments.filter(item => item.momentId !== id)
   setState(state)
-  removed.forEach(cleanupMomentMedia)
   return true
 }
 
@@ -580,7 +621,6 @@ function deleteContribution(id) {
   state.contributions = state.contributions.filter(one => one.id !== id)
   state.comments = state.comments.filter(comment => comment.perspectiveId !== id)
   setState(state)
-  cleanupMomentMedia(item)
   return true
 }
 
@@ -708,7 +748,6 @@ function deleteChapter(id) {
   state.invites = state.invites.filter(item => item.chapterId !== id)
   if (state.activeChapterId === id) state.activeChapterId = ''
   setState(state)
-  removed.forEach(cleanupMomentMedia)
   return true
 }
 
@@ -832,8 +871,8 @@ function search(keyword) {
 function exportChapterSnapshot(chapterId) {
   const state = getState()
   const chapter = rawChapter(state, chapterId)
-  if (!chapter) return null
-  const moments = state.moments.filter(item => item.chapterId === chapterId && item.status !== 'DRAFT')
+  if (!canReadChapter(chapter, state)) return null
+  const moments = state.moments.filter(item => item.chapterId === chapterId && item.status !== 'DRAFT' && canReadMoment(item, state))
   const momentIds = moments.map(item => item.id)
   return clone({
     chapter,
@@ -844,7 +883,14 @@ function exportChapterSnapshot(chapterId) {
   })
 }
 
-function mergeSharedSnapshot(snapshot) {
+function chapterVersions(id) {
+  if (!cachedState) init()
+  return new Map(cachedState.moments
+    .filter(m => m.chapterId === id && m.syncState === 'synced')
+    .map(m => [m.id, m.serverVersion]))
+}
+
+function mergeSharedSnapshot(snapshot, versionsBeforePull) {
   if (!snapshot || (!snapshot.chapter && !snapshot.moment)) return null
   const state = getState()
   const merge = (local, remote) => {
@@ -853,6 +899,7 @@ function mergeSharedSnapshot(snapshot) {
       if (state.deletedIds.includes(item.id)) return
       const index = result.findIndex(one => one.id === item.id)
       if (index >= 0 && (result[index].syncState === 'pending' || result[index].status === 'DRAFT')) return
+      if (index >= 0 && result[index].serverVersion > item.serverVersion) return
       const value = Object.assign({}, item, { syncState: 'synced', accessRevoked: false }); if (index >= 0 && result[index].favorite !== undefined) value.favorite = result[index].favorite
       if (index < 0) result.push(value)
       else result[index] = value
@@ -864,6 +911,19 @@ function mergeSharedSnapshot(snapshot) {
   if (snapshot.chapter) {
     const pending = state.pendingOps.some(op => op.action === 'saveChapter' && op.id === snapshot.chapter.id)
     if (!pending) state.chapters = merge(state.chapters, [Object.assign({},snapshot.chapter,{accessRevoked:false})])
+  }
+  // Only a complete chapter response can establish that an entry has moved away.
+  if (snapshot.chapter && Array.isArray(snapshot.moments)) {
+    const ids = new Set(snapshot.moments.map(item => item.id))
+    const missing = new Set(state.moments.filter(item =>
+      item.chapterId === snapshot.chapter.id && item.status !== 'DRAFT' &&
+      item.syncState === 'synced' && !ids.has(item.id) &&
+      (!versionsBeforePull || (versionsBeforePull.has(item.id) && versionsBeforePull.get(item.id) === item.serverVersion)) &&
+      !state.pendingOps.some(op => op.id === item.id || Object.values(op.data || {}).some(v => v && v.momentId === item.id))
+    ).map(item => item.id))
+    state.moments = state.moments.filter(item => !missing.has(item.id))
+    state.contributions = state.contributions.filter(item => !missing.has(item.momentId))
+    state.comments = state.comments.filter(item => !missing.has(item.momentId))
   }
   state.moments = merge(state.moments, snapshot.moments || (snapshot.moment ? [snapshot.moment] : []))
   state.contributions = merge(state.contributions, snapshot.contributions)
@@ -881,7 +941,7 @@ function mergeSharedSnapshot(snapshot) {
 function reset() { return setState(clone(demo)) }
 
 module.exports = {
-  init, getState, setState, getCurrentUser, getUser, getUsers, setCurrentUser, adoptIdentity, activateCloudIdentity, saveProfile, getSettings, updateSettings,
+  init, getState, setState, chapterVersions, getCurrentUser, getUser, getUsers, setCurrentUser, adoptIdentity, activateCloudIdentity, saveProfile, getSettings, updateSettings,
   getChapters, getChapter, getActiveChapter, setActiveChapter, getMembers, getMoments, getTimelineMoments, getCalendarData, getMapData,
   getMoment, saveMoment, deleteMoment,
   toggleFavorite, saveChapter, saveGoal, deleteGoal, moveGoal, toggleGoal, saveContribution, deleteContribution, saveComment, deleteComment,
@@ -890,7 +950,17 @@ module.exports = {
 }
 
 function getDrafts() { const state = getState(); return state.moments.filter(item => item.creatorId === state.currentUserId && item.status === 'DRAFT').map(item => decorateMoment(item, state)) }
-function saveEditorDraft(key, value) { const state = getState(); if (value) state.editorDrafts[key] = Object.assign({}, value, { savedAt: new Date().toISOString() }); else delete state.editorDrafts[key]; setState(state); return true }
+function saveEditorDraft(key, value, previousKey) {
+  const state = getState()
+  if (previousKey && previousKey !== key) {
+    if (state.editorDrafts[key]) throw new Error('目标位置已有草稿，请先在「我的 → 草稿」中处理')
+    delete state.editorDrafts[previousKey]
+  }
+  if (value) state.editorDrafts[key] = Object.assign({}, value, { savedAt: new Date().toISOString() })
+  else delete state.editorDrafts[key]
+  setState(state)
+  return true
+}
 function getEditorDraft(key) { return clone(getState().editorDrafts[key] || null) }
 function getWritingDrafts() {
   const state = getState()
@@ -899,7 +969,12 @@ function getWritingDrafts() {
     const draft = state.editorDrafts[key]
     const scope = key.slice(prefix.length)
     let url = '/pages/moment/editor/index'
-    if (scope.startsWith('moment:')) {
+    if (scope.startsWith('new:')) {
+      const [, chapterId, suffix] = scope.split(':')
+      url += '?chapterId=' + chapterId
+      if (date.isDateKey(suffix)) url += '&date=' + suffix
+      if (suffix === 'legacy') url += '&legacy=1'
+    } else if (scope.startsWith('moment:')) {
       const moment = getMoment(scope.slice(7))
       if (!moment || !moment.canEdit) return null
       url += '?id=' + moment.id

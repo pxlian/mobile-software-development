@@ -5,11 +5,12 @@
   <view class="member-row" wx:for="{{members}}" wx:key="id">
    <view class="member-avatar"><image wx:if="{{item.avatar}}" src="{{item.avatar}}" mode="aspectFill" data-index="{{index}}" binderror="avatarError"/><text wx:else>{{item.nickname[0]}}</text></view>
    <view class="member-copy"><text>{{item.nickname}}{{item.isMe ? '（我）' : ''}}</text><text class="member-role">{{item.isOwner ? 'Chapter 创建者' : '共同记录者'}}</text></view>
-   <button wx:if="{{chapter.isOwner && !item.isOwner}}" class="ui-button remove" data-id="{{item.id}}" bindtap="removeMember" disabled="{{busy}}">移除</button>
+   <button wx:if="{{chapter.isOwner && !item.isOwner}}" class="ui-button remove" data-id="{{item.id}}" bindtap="removeMember" disabled="{{busy || preparing}}">移除</button>
   </view>
   <view wx:if="{{chapter.isOwner}}" class="invite-box">
-   <button class="ui-button primary-button" loading="{{preparing}}" disabled="{{preparing}}" bindtap="copyInvite">{{preparing ? '正在准备邀请' : '复制邀请信息'}}</button>
+   <button class="ui-button primary-button" loading="{{preparing}}" disabled="{{preparing || busy}}" bindtap="copyInvite">{{preparing ? '正在准备邀请' : '复制邀请信息'}}</button>
    <text class="invite-scope">把邀请信息发给朋友。对方在「生活 → 加入共同记录」粘贴后确认加入，7 天内有效。</text>
+   <button class="ui-button section-link" bindtap="revokeInvites" disabled="{{busy || preparing}}">撤销本章全部邀请码</button>
   </view>
   <button wx:else class="ui-button danger-button leave" bindtap="leave" disabled="{{busy}}">退出 Chapter</button>
  </view>

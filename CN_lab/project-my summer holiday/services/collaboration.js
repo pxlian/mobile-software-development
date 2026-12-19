@@ -27,6 +27,7 @@ const errors = {
  INVITE_INVALID: '邀请已失效，请重新邀请', INVITE_NOT_FOR_USER: '这份邀请不属于当前账号',
  CONFLICT: '其他设备修改了同一内容，请在“我的 → 同步与数据”选择保留的版本',
  DELETED: '这条内容已在另一台设备删除', UNKNOWN_ACTION: '云端 collaboration 需要重新部署',
+ CHAPTER_CLOSED: '章节已结束，只能补记章内日期，或请创建者恢复章节',
  CHAPTER_NOT_FOUND: '这个 Chapter 不存在或已被删除',
  MOMENT_NOT_FOUND: '这个 Moment 不存在或已被删除', PERSPECTIVE_NOT_FOUND: '这段视角已不存在，暂时无法评论',
  SHARED_MOVE_FORBIDDEN: '共同记录暂时不能更换 Chapter，以免改变他人的访问范围',
@@ -74,7 +75,7 @@ async function bootstrap(force) {
   const localIdentity = /^(local-|user-)/.test(profile.id)
   const user = await call('ensureUser', { profile: localIdentity ? { nickname: profile.nickname, avatar: profile.avatar && profile.avatar.startsWith('cloud://') ? profile.avatar : '', bio: profile.bio || '' } : {} })
   if (user.id !== profile.id && !store.activateCloudIdentity(user)) throw { code: 'LOCAL_WRITE_FAILED', message: store.getLastError() }
-  if (user.id !== profile.id) lastLibraryRefresh = 0
+  if (user.id !== profile.id) { lastLibraryRefresh = 0; lastSyncedAt = '' }
   verifiedId = user.id
   if (!store.queueLocalContent()) throw { code: 'LOCAL_WRITE_FAILED', message: store.getLastError() }
   return user
@@ -153,7 +154,7 @@ function flush() {
   }
   const remaining = store.getPendingOps()
   if (firstFailure) remember(firstFailure)
-  else if (!remaining.length) { clearError(); lastSyncedAt = new Date().toISOString() }
+  else if (!remaining.length) clearError()
   return !remaining.length
  })().catch(error => { remember(error, 'flush'); return false }).finally(() => { flushing = null })
  return flushing
@@ -174,8 +175,9 @@ async function pullRemote(kind, id) {
    await flush()
    if (store.getPendingOps().some(op => op.id === id && op.action.startsWith('save'))) return null
   }
+  const versions = kind === 'chapter' ? store.chapterVersions(id) : null
   const snapshot = await call(kind === 'chapter' ? 'getChapter' : 'getMoment', kind === 'chapter' ? { chapterId: id } : { momentId: id })
-  if (!store.mergeSharedSnapshot(snapshot)) throw { code: 'LOCAL_WRITE_FAILED', message: store.getLastError() || '同步内容未能写入本机' }
+  if (!store.mergeSharedSnapshot(snapshot, versions)) throw { code: 'LOCAL_WRITE_FAILED', message: store.getLastError() || '同步内容未能写入本机' }
   return snapshot
  } catch (error) {
   remember(error, error.action || 'get' + kind)
@@ -246,8 +248,13 @@ async function joinInvite(value) {
  if (!code) throw new Error('邀请码不完整，请重新粘贴')
  await ready()
  const snapshot = await call('joinInvite', { code })
- if (!store.mergeSharedSnapshot(snapshot)) throw new Error(store.getLastError() || '邀请已接受，但内容尚未保存到本机，请重试')
+ // Join responses can overlap an upload. The next normal pull reconciles removals.
+ if (!store.mergeSharedSnapshot(snapshot, new Map())) throw new Error(store.getLastError() || '邀请已接受，但内容尚未保存到本机，请重试')
  return snapshot.chapter ? { scope: 'chapter', id: snapshot.chapter.id } : { scope: 'moment', id: snapshot.moment.id }
+}
+async function revokeInvites(chapterId) {
+ await ready()
+ return call('revokeInvites', { chapterId })
 }
 async function removeMember(chapterId, memberId) {
  try {
@@ -280,4 +287,4 @@ async function readConflict(key) {
 }
 async function resolveConflict(conflict, useLocal) { if (!store.resolveConflict(conflict.op, conflict.remote, useLocal)) throw new Error(store.getLastError() || '内容已有变化，请重新检查'); if (!useLocal) store.mergeSharedSnapshot(conflict.snapshot); return flush() }
 function getSyncStatus() { return { syncing: !!flushing || !!refreshing, pending: store.getPendingOps().length, error: lastError, diagnostic, lastSyncedAt } }
-module.exports = { parseInviteCode, inviteText, readConflict, resolveConflict, enabled, bootstrap, flush, refreshAll, createInvite, createMomentInvite, peekInvite, joinInvite, removeMember, updateProfile, upload, getSyncStatus, pullChapter: id => pull('chapter', id), pullMoment: id => pull('moment', id), getLastError: () => lastError }
+module.exports = { parseInviteCode, inviteText, readConflict, resolveConflict, enabled, bootstrap, flush, refreshAll, createInvite, createMomentInvite, peekInvite, joinInvite, removeMember, revokeInvites, updateProfile, upload, getSyncStatus, pullChapter: id => pull('chapter', id), pullMoment: id => pull('moment', id), getLastError: () => lastError }

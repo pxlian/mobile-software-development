@@ -61,7 +61,15 @@ async function saveChapter(user,event) { const input=event.chapter||{};const exi
 function content(input) { const item=pick(input,['id','content','media','voicePath','voiceDuration','location','latitude','longitude','localDateKey','createdAt']);if(Array.isArray(input.tags))item.tags=input.tags.filter(tag=>typeof tag==='string').map(tag=>tag.trim()).filter(Boolean).slice(0,8);item.content=String(item.content||'').slice(0,20000);item.media=(Array.isArray(item.media)?item.media:[]).slice(0,12).map(x=>pick(x,['id','type','path']));if(!item.content.trim()&&!item.media.length&&!item.voicePath)fail('EMPTY_CONTENT');item.type=item.media.length?'photo':item.voicePath?'voice':'text';return item }
 async function saveMoment(user,event) {
   const input=event.moment||{};const existing=await one('moments',input.id);if(existing&&existing.creatorId!==user)fail('CREATOR_ONLY')
-  if(input.status==='DRAFT')fail('DRAFT_PRIVATE');if(input.chapterId)await requireChapter(input.chapterId,user)
+  if(input.status==='DRAFT')fail('DRAFT_PRIVATE');if(input.chapterId) {
+    const chapter = await requireChapter(input.chapterId,user)
+    if (chapter.status !== 'ONGOING' && (!existing || existing.chapterId !== chapter.id || (input.localDateKey && input.localDateKey !== existing.localDateKey))) {
+      const day = input.localDateKey
+      if (chapter.status !== 'COMPLETED' || !/^\d{4}-\d{2}-\d{2}$/.test(day) ||
+          !Number.isFinite(Date.parse(day)) || new Date(day).toISOString().slice(0,10) !== day ||
+          !chapter.startDate || !chapter.endDate || day < chapter.startDate || day > chapter.endDate) fail('CHAPTER_CLOSED')
+    }
+  }
   if(existing&&existing.chapterId!==input.chapterId){const rows=await list('contributions',{momentId:input.id});if((existing.participantIds||[]).length||rows.some(x=>!x.deleted))fail('SHARED_MOVE_FORBIDDEN');if(existing.chapterId)await requireChapter(existing.chapterId,user)}
   const item=Object.assign(content(input),{creatorId:user,chapterId:input.chapterId||'',status:'PUBLISHED'})
   if(!existing)item.participantIds=[]
@@ -84,9 +92,10 @@ async function invitation(code,user) {
   if(typeof code!=='string'||!/^([A-F0-9]{12}|[a-f0-9]{48})$/.test(code))fail('INVITE_INVALID');const rows=await db.collection(tables.invites).where({code}).limit(1).get();const invite=rows.data[0];if(!invite||invite.revoked||invite.expiresAt<=Date.now())fail('INVITE_INVALID');if(invite.memberId&&invite.memberId!==user)fail('INVITE_NOT_FOR_USER')
   const scope=invite.scope||'chapter';const target=await one(scope==='moment'?'moments':'chapters',scope==='moment'?invite.momentId:invite.chapterId);if(!target||target.deleted)fail('INVITE_INVALID');if(scope==='moment'&&target.chapterId){const c=await one('chapters',target.chapterId);if(!c||c.deleted)fail('INVITE_INVALID')}
   if((scope==='chapter'?target.ownerId:target.creatorId)!==invite.createdBy)fail('INVITE_INVALID')
+  if (scope === 'chapter' && invite.inviteEpoch !== target.inviteEpoch) fail('INVITE_INVALID')
   return {invite,target,scope}
 }
-async function createInvite(user,event) { const scope=event.scope==='moment'?'moment':'chapter';const target=scope==='moment'?await requireMoment(event.momentId,user):await requireChapter(event.chapterId,user);if((scope==='moment'?target.creatorId:target.ownerId)!==user)fail('OWNER_ONLY');const invite={id:'invite-'+crypto.randomBytes(16).toString('hex'),code:crypto.randomBytes(6).toString('hex').toUpperCase(),scope,createdBy:user,expiresAt:Date.now()+7*86400000};invite[scope==='moment'?'momentId':'chapterId']=target.id;await write('invites',invite.id,invite);return clean(invite) }
+async function createInvite(user,event) { const scope=event.scope==='moment'?'moment':'chapter';const target=scope==='moment'?await requireMoment(event.momentId,user):await requireChapter(event.chapterId,user);if((scope==='moment'?target.creatorId:target.ownerId)!==user)fail('OWNER_ONLY');const invite={id:'invite-'+crypto.randomBytes(16).toString('hex'),code:crypto.randomBytes(6).toString('hex').toUpperCase(),scope,createdBy:user,expiresAt:Date.now()+7*86400000};invite[scope==='moment'?'momentId':'chapterId']=target.id;if(scope==='chapter' && target.inviteEpoch)invite.inviteEpoch=target.inviteEpoch;await write('invites',invite.id,invite);return clean(invite) }
 async function peekInvite(user,event) {
  const {target,scope,invite}=await invitation(event.code,user)
  const owner=await one('users',invite.createdBy)
@@ -100,7 +109,31 @@ async function peekInvite(user,event) {
   expiresAt:invite.expiresAt
  })
 }
-async function joinInvite(user,event) { const {target,scope}=await invitation(event.code,user);await db.collection(tables[scope==='moment'?'moments':'chapters']).doc(target._id).update({data:{[scope==='moment'?'participantIds':'memberIds']:command.addToSet(user)}});return scope==='moment'?momentSnapshot(target.id,user):chapterSnapshot(target.id,user) }
-async function removeMember(user,event) { const c=await requireChapter(event.chapterId,user);if(event.memberId===c.ownerId)fail('OWNER_ONLY');if(c.ownerId!==user&&event.memberId!==user)fail('OWNER_ONLY');await db.collection(tables.chapters).doc(c._id).update({data:{memberIds:command.pull(event.memberId)}});return true }
+async function joinInvite(user,event) {
+  const {target,scope} = await invitation(event.code,user)
+  const single = scope === 'moment'
+  const query = { _id: target._id }
+  // Check the epoch in the same update so an in-flight join cannot undo removal.
+  if (!single) query.inviteEpoch = target.inviteEpoch || command.exists(false)
+  const result = await db.collection(single ? tables.moments : tables.chapters).where(query).update({
+    data: { [single ? 'participantIds' : 'memberIds']: command.addToSet(user) }
+  })
+  if (!result.stats.updated && !(target[single ? 'participantIds' : 'memberIds'] || []).includes(user)) fail('INVITE_INVALID')
+  return single ? momentSnapshot(target.id,user) : chapterSnapshot(target.id,user)
+}
+async function changeChapterAccess(user,event,revokeOnly) {
+  const chapter = await requireChapter(event.chapterId,user)
+  const owner = chapter.ownerId === user
+  if (revokeOnly && !owner) fail('OWNER_ONLY')
+  const data = {}
+  if (!revokeOnly) {
+    const member = validId(event.memberId)
+    if (member === chapter.ownerId || (!owner && member !== user)) fail('OWNER_ONLY')
+    data.memberIds = command.pull(member)
+  }
+  if (owner) data.inviteEpoch = crypto.randomBytes(16).toString('hex')
+  await db.collection(tables.chapters).doc(chapter._id).update({data})
+  return true
+}
 async function listMine(user) { const chapters=(await list('chapters',{memberIds:user})).filter(x=>!x.deleted);const personal=(await list('moments',{creatorId:user})).filter(x=>!x.deleted&&!x.chapterId&&x.status!=='DRAFT');const invited=(await list('moments',{participantIds:user})).filter(x=>!x.deleted);return {chapterIds:chapters.map(x=>x.id),momentIds:[...new Set(personal.concat(invited).map(x=>x.id))]} }
-exports.main=async event=>{try{const user=cloud.getWXContext().OPENID;if(!user)fail('UNAUTHENTICATED');if(event.expectedUserId&&event.expectedUserId!==user)fail('IDENTITY_MISMATCH');const actions={ensureUser:()=>ensureUser(user,event.profile,event.update===true),saveChapter:()=>saveChapter(user,event),saveMoment:()=>saveMoment(user,event),saveContribution:()=>saveContribution(user,event),saveComment:()=>saveComment(user,event),getChapter:()=>chapterSnapshot(event.chapterId,user),getMoment:()=>momentSnapshot(event.momentId,user),deleteChapter:()=>deleteItem(user,'chapters',event.chapterId),deleteMoment:()=>deleteItem(user,'moments',event.momentId),deleteContribution:()=>deleteItem(user,'contributions',event.contributionId),deleteComment:()=>deleteItem(user,'comments',event.commentId),createInvite:()=>createInvite(user,event),peekInvite:()=>peekInvite(user,event),joinInvite:()=>joinInvite(user,event),removeMember:()=>removeMember(user,event),listMine:()=>listMine(user)};if(!actions[event.action])fail('UNKNOWN_ACTION');return {ok:true,protocolVersion:2,userId:user,data:clean(await actions[event.action]())}}catch(e){const detail=String(e.errMsg||e.message||'UNKNOWN_ERROR');let code=e.message||'UNKNOWN_ERROR';if(/DATABASE_COLLECTION_NOT_EXIST|collection.{0,60}(not exist|not found)|集合不存在|-502005/i.test(detail))code='DATABASE_COLLECTION_NOT_EXIST';else if(/DATABASE_PERMISSION_DENIED|permission denied/i.test(detail))code='DATABASE_PERMISSION_DENIED';return {ok:false,error:code,detail}}}
+exports.main=async event=>{try{const user=cloud.getWXContext().OPENID;if(!user)fail('UNAUTHENTICATED');if(event.expectedUserId&&event.expectedUserId!==user)fail('IDENTITY_MISMATCH');const actions={ensureUser:()=>ensureUser(user,event.profile,event.update===true),saveChapter:()=>saveChapter(user,event),saveMoment:()=>saveMoment(user,event),saveContribution:()=>saveContribution(user,event),saveComment:()=>saveComment(user,event),getChapter:()=>chapterSnapshot(event.chapterId,user),getMoment:()=>momentSnapshot(event.momentId,user),deleteChapter:()=>deleteItem(user,'chapters',event.chapterId),deleteMoment:()=>deleteItem(user,'moments',event.momentId),deleteContribution:()=>deleteItem(user,'contributions',event.contributionId),deleteComment:()=>deleteItem(user,'comments',event.commentId),createInvite:()=>createInvite(user,event),peekInvite:()=>peekInvite(user,event),joinInvite:()=>joinInvite(user,event),removeMember:()=>changeChapterAccess(user,event,false),revokeInvites:()=>changeChapterAccess(user,event,true),listMine:()=>listMine(user)};if(!actions[event.action])fail('UNKNOWN_ACTION');return {ok:true,protocolVersion:2,userId:user,data:clean(await actions[event.action]())}}catch(e){const detail=String(e.errMsg||e.message||'UNKNOWN_ERROR');let code=e.message||'UNKNOWN_ERROR';if(/DATABASE_COLLECTION_NOT_EXIST|collection.{0,60}(not exist|not found)|集合不存在|-502005/i.test(detail))code='DATABASE_COLLECTION_NOT_EXIST';else if(/DATABASE_PERMISSION_DENIED|permission denied/i.test(detail))code='DATABASE_PERMISSION_DENIED';return {ok:false,error:code,detail}}}

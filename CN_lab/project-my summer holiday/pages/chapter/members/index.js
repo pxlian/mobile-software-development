@@ -16,7 +16,7 @@ Page({
  },
  async prepareInvite() {
   if (this.data.preparing) return
-  if (this.data.invite && this.data.invite.expiresAt > Date.now() + 60000) return
+  if (this.data.busy) return
   this.setData({ preparing: true, invite: null, error: '' })
   try { this.setData({ invite: await cloud.createInvite(this.data.id) }) }
   catch (error) { this.setData({ error: error.message }) }
@@ -30,7 +30,7 @@ Page({
  removeMember(e) {
   const member = this.data.members.find(item => item.id === e.currentTarget.dataset.id)
   if (!member || member.isOwner || !this.data.chapter.isOwner || this.data.busy) return
-  wx.showModal({ title: '移除 ' + member.nickname + '？', content: '对方发布的记录会保留，已接受的单个 Moment 邀请不受影响。', confirmText: '移除',
+  wx.showModal({ title: '移除 ' + member.nickname + '？', content: '旧章节邀请码将全部失效。对方发布的记录会保留，已接受的单条邀请不受影响。', confirmText: '移除',
    success: result => { if (result.confirm) this.changeMembership(member.id) } })
  },
  leave() {
@@ -38,8 +38,22 @@ Page({
   wx.showModal({ title: '退出这个 Chapter？', content: '你留下的共同记录会保留。', confirmText: '退出',
    success: result => { if (result.confirm) this.changeMembership(store.getCurrentUser().id) } })
  },
+ revokeInvites() {
+  if (this.data.busy || this.data.preparing) return
+  wx.showModal({ title: '撤销本章全部邀请码？', content: '已加入的成员不受影响。之后可以重新生成邀请码。', confirmText: '撤销',
+   success: async result => {
+    if (!result.confirm) return
+    this.setData({ busy: true, invite: null, error: '' })
+    try {
+     await cloud.revokeInvites(this.data.id)
+     wx.showToast({ title: '旧邀请已失效', icon: 'success' })
+    } catch (error) { this.setData({ error: error.message }) }
+    finally { this.setData({ busy: false }) }
+   }
+  })
+ },
  async changeMembership(memberId) {
-  this.setData({ busy: true, error: '' })
+  this.setData({ busy: true, invite: null, error: '' })
   const leaving = memberId === store.getCurrentUser().id
   const ok = await cloud.removeMember(this.data.id, memberId)
   this.setData({ busy: false })

@@ -3,13 +3,13 @@ const clone=x=>x==null?x:JSON.parse(JSON.stringify(x))
 let memory={},writes=0,failWrite=false,removed=[]
 global.wx={getStorageSync:k=>clone(memory[k]),setStorageSync(k,v){if(failWrite)throw Error('full');memory[k]=clone(v);writes++},removeSavedFile(o){removed.push(o.filePath)}}
 const store=require('../services/store')
-const fresh=()=>{memory={};store.init();return store.getCurrentUser().id}
+const fresh=()=>{memory={};store.init(true);return store.getCurrentUser().id}
 const actor=fresh()
 assert.equal(store.getChapters().length,0,'首次安装没有示例内容')
 assert.equal(store.getMoments().length,0)
 let before=writes;store.getState();store.getChapters();assert.equal(writes,before,'读取不写缓存')
 const legacy={schemaVersion:2,currentUserId:'owner',users:[{id:'owner',nickname:'我'}],chapters:[{id:'old',ownerId:'owner',memberIds:['owner'],title:'旧章节',goals:[{id:'g',title:'历史目标'}]}],moments:[{id:'old-m',chapterId:'old',creatorId:'owner',content:'旧记录',createdAt:'2024-07-18T23:00:00+08:00'}],contributions:[],invites:[]}
-memory={'ongoing:data:v2':clone(legacy)};store.init()
+memory={'ongoing:data:v2':clone(legacy)};store.init(true)
 assert.deepEqual(memory['ongoing:backup:before-v3'],legacy)
 assert.equal(store.getState().schemaVersion,3);assert.equal(store.getChapter('old').goals[0].title,'历史目标')
 assert.equal(store.getMoment('old-m').localDateKey,'2024-07-18')
@@ -37,7 +37,11 @@ assert.equal(store.saveContribution({id:perspective.id,momentId:mixed.id,content
 assert.equal(store.deleteContribution(perspective.id),false)
 assert.equal(store.getPerspectives(mixed.id).length,2)
 assert.equal(store.saveMoment({id:mixed.id,chapterId:b.id,content:'改归属'}),null,'共同记录不可随意改变访问范围')
-store.completeChapter(a.id,'');assert.ok(store.saveMoment({chapterId:a.id,content:'后来补记'}))
+store.completeChapter(a.id,'')
+assert.equal(store.getChapter(a.id).canAddMoment,false)
+assert.equal(store.saveMoment({chapterId:a.id,content:'普通新增'}),null)
+assert.equal(store.saveMoment({chapterId:a.id,content:'超出范围',localDateKey:'2001-01-01'}),null)
+assert.ok(store.saveMoment({chapterId:a.id,content:'后来补记',localDateKey:store.getChapter(a.id).endDate}))
 const end=store.getChapter(a.id).endDate;store.completeChapter(a.id,'结语');assert.equal(store.getChapter(a.id).endDate,end)
 store.setChapterStatus(a.id,'ONGOING');assert.equal(store.getChapter(a.id).endDate,'')
 const local=store.saveMoment({chapterId:b.id,content:'尚未同步'})
@@ -58,5 +62,24 @@ const single=store.saveMoment({content:'邀请一个人'});const shared=store.ge
 store.revokeAccess('moment',single.id);assert.equal(store.getMoment(single.id),null)
 store.setCurrentUser('openid');const c=store.saveChapter({title:'很多记录'});for(let i=0;i<205;i++)assert.ok(store.saveMoment({chapterId:c.id,content:'记录 '+i,localDateKey:'2026-09-01'}))
 assert.equal(store.getReviewData(c.id).moments.length,205);assert.equal(store.getCalendarData(c.id,'2026-09','2026-09-01').selectedMomentCount,205)
-const read=wx.getStorageSync;wx.getStorageSync=()=>{throw Error('read failure')};before=writes;assert.throws(()=>store.init(),/现有记录未被覆盖/);assert.equal(writes,before);wx.getStorageSync=read
+const baseline = store.chapterVersions(c.id)
+const concurrent = store.saveMoment({chapterId:c.id,content:'拉取过程中确认的记录'})
+const op = store.getPendingOps().find(op=>op.id===concurrent.id)
+store.acknowledgeOperation(op,{id:concurrent.id,serverVersion:1})
+store.mergeSharedSnapshot({chapter:store.getChapter(c.id),moments:[]},baseline)
+assert.ok(store.getMoment(concurrent.id))
+const photo = {id:'photo',path:'/saved/keep.jpg'}
+const key = 'openid:new'
+store.saveEditorDraft(key, {media:[photo],voicePath:'/saved/draft.mp3'})
+const mediaEntry = store.saveMoment({media:[photo]})
+failWrite = true
+assert.equal(store.saveEditorDraft(key,null),null)
+assert.ok(!removed.includes('/saved/draft.mp3'))
+failWrite = false
+store.saveEditorDraft(key,null)
+assert.ok(removed.includes('/saved/draft.mp3'))
+assert.ok(!removed.includes(photo.path))
+store.saveMoment({id:mediaEntry.id,content:'替换照片',media:[]})
+assert.ok(removed.includes(photo.path))
+const read=wx.getStorageSync;wx.getStorageSync=()=>{throw Error('read failure')};before=writes;assert.throws(()=>store.init(true),/现有记录未被覆盖/);assert.equal(writes,before);wx.getStorageSync=read
 console.log('archive behavior passed: migration, mixed media, drafts, permissions, late entries, offline writes, sync races, tombstones, 205 records')

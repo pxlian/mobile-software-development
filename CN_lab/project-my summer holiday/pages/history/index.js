@@ -17,7 +17,7 @@ Page({
     const chapters = store.getChapters()
     const visibleChapters = this.data.active === 'all' ? chapters : chapters.filter(chapter =>
       this.data.active === 'ONGOING' ? chapter.status === 'ONGOING' : chapter.status !== 'ONGOING')
-    const all = store.getMoments().filter(m => m.canEdit || m.participantCount > 1).sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) ||
+    const all = store.getMoments().sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) ||
       String(b.localDateKey || '').localeCompare(String(a.localDateKey || '')) ||
       date.timestamp(b.createdAt) - date.timestamp(a.createdAt))
     const months = []
@@ -41,8 +41,7 @@ Page({
       day.moments.push(packed);
       if (!day.mine) day.mine = [];
       if (!day.shared) day.shared = [];
-      const isMineOnly = moment.canEdit && moment.participantCount <= 1;
-      if (isMineOnly) day.mine.push(packed); else day.shared.push(packed);
+      if (moment.participantCount <= 1) day.mine.push(packed); else day.shared.push(packed);
     })
     this.setData({
       chapters: visibleChapters, months, totalMoments: all.length,
